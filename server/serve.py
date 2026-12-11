@@ -2,6 +2,7 @@
 
     python server/serve.py [--port 8765] [--dir <board folder>] [--prompt "deliver #{id}"]
                            [--max-sessions 4] [--idle-minutes 15] [--wt-profile PowerShell]
+                           [--terminal wtai,wt]
 
 GET serves the board folder like `python -m http.server`, directory index
 included, so the page reads `sessions/` the same way.
@@ -11,6 +12,7 @@ POST api/queue {"action": "add", "workItem": "1234", "cwd": "<a path from projec
                {"action": "cancel" | "first" | "release", "id": "<item id>"}
                {"action": "limit", "cwd": "<a path from projects>", "max": 2}
                {"action": "open", "cwd": "<a path from projects>"}
+               {"action": "orchestrate", "cwd": "<a path from projects>"}
 
 An item starts when its project has a free slot (one by default, as two
 sessions in one working copy get in each other's way) and fewer than
@@ -31,7 +33,10 @@ the board folder, so a restart picks it up.
 
 "open" starts an empty `claude --session-id <id>` in a project right away. It
 is not a queue item: it takes no slot, and memory pressure doesn't hold it (the
-page asks first).
+page asks first). "orchestrate" does the same with the fixed prompt
+`orchestrate adopt`, at most once per project within ORCHESTRATE_MS: a finishing
+orchestrator starts a successor that adopts the project's solo deliver sessions,
+and two finishing at once must not start two.
 
 Only a work item number and one of the projects that sessions have reported can
 be sent: the server never runs text from a request.
@@ -64,13 +69,15 @@ MAX_PER_PROJECT = 8
 TICK_S = 5
 GONE_MS = 60_000  # a status file this old belongs to a session that is gone
 START_MS = 180_000  # a started item with no status file after this never came up
+ORCHESTRATE_PROMPT = "orchestrate adopt"
+ORCHESTRATE_MS = START_MS  # a second "orchestrate" for a project inside this is refused
 KEEP_ENDED = 20  # finished, failed and cancelled items kept for the page
 KEEP_STARTED = 500  # session ids of trimmed items, so their sessions never count as outside ones
 # Memory pressure, in percent of RAM and of the commit limit, that holds the queue:
 # no new item starts from HOLD until both drop below RELEASE. The page's header
 # strip turns orange at the same HOLD values.
-RAM_HOLD, COMMIT_HOLD = 90, 85
-RAM_RELEASE, COMMIT_RELEASE = 85, 80
+RAM_HOLD, COMMIT_HOLD = 90, 90
+RAM_RELEASE, COMMIT_RELEASE = 85, 85
 MACHINE_STALE_MS = 180_000  # an older machine sample doesn't count
 # The page from this repo rather than the board folder's copy, which a session
 # only refreshes when it starts.
@@ -346,13 +353,22 @@ def launch_command(claude: str, cwd: str, prompt: str, session_id: str, wt: str 
     return [wt, "-w", "0", "new-tab", *(["-p", profile] if profile else []), "-d", cwd, *args]
 
 
-def launch(cwd: str, prompt: str, session_id: str, wt_profile: str = "") -> None:
+def find_terminal(names: str, which=shutil.which) -> str | None:
+    """The first of the comma-separated terminals on PATH. wtai is Intelligent
+    Terminal's launcher, which takes the same command line as wt."""
+    for name in (n.strip() for n in names.split(",")):
+        if name and (path := which(name)):
+            return path
+    return None
+
+
+def launch(cwd: str, prompt: str, session_id: str, wt_profile: str = "", terminal: str = "wt") -> None:
     if os.name != "nt":
         raise NotImplementedError("starting a session is only implemented on Windows")
     claude = shutil.which("claude")
     if not claude:
         raise FileNotFoundError("claude is not on PATH")
-    cmd = launch_command(claude, cwd, prompt, session_id, shutil.which("wt"), wt_profile)
+    cmd = launch_command(claude, cwd, prompt, session_id, find_terminal(terminal), wt_profile)
     flags = subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(cmd, cwd=cwd, env=child_env(), creationflags=flags,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -465,6 +481,19 @@ class Queue:
                 item = {"id": uuid.uuid4().hex[:12], "workItem": work_item, "cwd": cwd, "name": name,
                         "state": "queued", "queuedAt": now}
                 q["items"].append(item)
+            elif action == "orchestrate":
+                project = check_folder(body, projects)
+                last = q.setdefault("orchestrated", {})
+                since = now - last.get(key(project["path"]), 0)
+                if since < ORCHESTRATE_MS:
+                    raise ValueError(f"an orchestrator was started in {project['name']} {since // 1000} s ago")
+                session_id = str(uuid.uuid4())
+                try:
+                    self.start(project["path"], ORCHESTRATE_PROMPT, session_id)
+                except (OSError, NotImplementedError) as e:
+                    raise ValueError(str(e)) from e
+                last[key(project["path"])] = now
+                item = {"sessionId": session_id, "cwd": project["path"], "name": project["name"], "startedAt": now}
             elif action == "limit":
                 project = check_project(body, projects)
                 q["limits"][key(project["path"])] = check_max(body)
@@ -483,7 +512,7 @@ class Queue:
                     q["items"].remove(item)
                     q["items"].insert(0, item)
             else:
-                raise ValueError("action must be add, cancel, first, release, limit or open")
+                raise ValueError("action must be add, cancel, first, release, limit, open or orchestrate")
             self.step(q)
             self.save(q)
             return item
@@ -644,6 +673,9 @@ def main() -> None:
                     help="a queued session idle this long, with nothing in the background, frees its slot")
     ap.add_argument("--wt-profile", default="PowerShell",
                     help='the Windows Terminal profile a new tab takes its icon and colors from; "" for none')
+    ap.add_argument("--terminal", default="wtai,wt",
+                    help="terminals to open a new tab in, first found on PATH wins: wtai is Intelligent Terminal, "
+                         "wt is Windows Terminal; none found opens a console window")
     # Find the log first, so that under pythonw.exe an argument error reaches it too.
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--dir", type=Path, default=default_board_dir())
@@ -658,7 +690,7 @@ def main() -> None:
     board = args.dir.resolve()
     board.mkdir(parents=True, exist_ok=True)
     queue = Queue(board, args.prompt, int(args.idle_minutes * 60_000), args.max_sessions,
-                  start=partial(launch, wt_profile=args.wt_profile))
+                  start=partial(launch, wt_profile=args.wt_profile, terminal=args.terminal))
     handler = type("BoardHandler", (Handler,), {"board": board, "port": args.port, "queue": queue,
                                              "log_ok": not to_file})
     try:
