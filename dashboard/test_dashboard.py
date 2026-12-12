@@ -114,7 +114,8 @@ def busy(now):
         'cache': {'at': now - 2 * MIN, 'ttl': '1h'},
         'crons': [{'id': 'c1', 'human': 'every 30 minutes', 'nextAt': now + 12 * MIN, 'recurring': True, 'prompt': 'check CI'}],
         'shells': [{'id': 'b1', 'summary': 'npm test --watch', 'since': now - 3 * MIN}],
-        'prs': [{'url': f'https://dev.azure.com/x/_git/r/pullrequest/{n}', 'repo': 'Mio.BI', 'number': n, 'host': 'ado'}
+        'prs': [{'url': f'https://dev.azure.com/x/_git/r/pullrequest/{n}', 'repo': 'Mio.BI', 'number': n, 'host': 'ado',
+                 **({'approved': now - 2 * MIN, 'merged': now - MIN} if n == 37457 else {'approved': now - MIN})}
                 for n in (37457, 37458)],
         'agents': [{'agentId': f'a{i}', 'type': t, 'status': st, 'description': t}
                    for i, (t, st) in enumerate([('general-purpose', 'idle'), ('wi-contract-review', 'done'),
@@ -308,6 +309,17 @@ class MessagesView(unittest.TestCase):
         rows = self.page.locator('#d-body .mmsg')
         self.assertEqual(rows.count(), 2)
         self.assertIn('Probe reply', rows.first.inner_text())
+
+    def test_the_session_id_copies_from_its_icon(self):
+        self.page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        self.tile(B).click()
+        self.settled()
+        icon = self.page.locator(f'#d-body .copy-icon[data-copy="{B}"]')
+        self.assertEqual(icon.get_attribute('title'), 'copy session id')
+        icon.click()
+        self.assertEqual(self.page.evaluate('navigator.clipboard.readText()'), B)
+        self.assertIn('copied', icon.get_attribute('class'))
+        self.assertEqual(icon.locator('svg').count(), 1)  # the icon stays, no text replaces it
 
     def test_a_plan_shows_above_its_orchestrator_with_each_items_session(self):
         plan = self.page.locator('.plan', has=self.page.locator('.p-by', has_text='orchestrate 24190'))

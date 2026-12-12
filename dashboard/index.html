@@ -387,6 +387,8 @@
   }
   .pr:hover { text-decoration: underline; }
   .pr-list a { color: var(--run); }
+  .approved { color: var(--ok); font-weight: 600; }
+  .merged { color: var(--bg-agent); font-weight: 600; }
   .meter { width: 44px; flex: none; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
   .meter i { display: block; height: 100%; background: var(--muted); border-radius: 2px; transition: width .6s ease; }
   .meter.hot i { background: var(--warn); }
@@ -445,6 +447,13 @@
     border-radius: 6px; padding: 4px 10px; cursor: pointer; color: var(--muted);
   }
   .copy:hover { color: var(--text); border-color: var(--muted); }
+  .copy-icon {
+    vertical-align: -2px; margin-left: 6px; padding: 1px 3px; background: none; border: 1px solid transparent;
+    border-radius: 4px; cursor: pointer; color: var(--faint); line-height: 0;
+  }
+  .copy-icon svg { fill: none; stroke: currentColor; stroke-width: 1.4; }
+  .copy-icon:hover { color: var(--text); border-color: var(--line); }
+  .copy-icon.copied { color: var(--ok); border-color: currentColor; }
   table.ag { width: 100%; border-collapse: collapse; font-size: 12px; }
   table.ag td { border-top: 1px solid var(--line); padding: 6px 8px 6px 0; vertical-align: top; }
   table.ag .ty { font-family: var(--mono); white-space: nowrap; }
@@ -811,6 +820,7 @@ function defang(raw) {
   for (const k of ['startedAt', 'updatedAt', 'stateSince', 'turns']) b[k] ??= 0
   b.cwd ??= ''
   b.prs = b.prs.filter((p) => typeof p.url === 'string' && p.url.startsWith('https://'))
+  for (const p of b.prs) for (const k of ['approved', 'merged']) if (!Number.isFinite(p[k])) delete p[k]
   delete b.memory
   delete b.machine
   b.sandboxed = true
@@ -1365,7 +1375,7 @@ function lastActive(s, now) {
 }
 function noteActivity(s, now) {
   const sig = JSON.stringify([s.state, s.turns, s.tools.map((t) => t.id), s.events.length, s.events.at(-1)?.t,
-    s.agents.map((a) => [a.key, a.status, a.lastTool]), s.messages?.length, s.shells?.map((b) => b.id), s.prs?.length,
+    s.agents.map((a) => [a.key, a.status, a.lastTool]), s.messages?.length, s.shells?.map((b) => b.id), s.prs?.map((p) => [p.number, !!p.approved, !!p.merged]),
     s.lastStepAt, s.lastToolEnd])
   const was = seen.get(s.sessionId)
   if (was?.sig === sig) return
@@ -1444,6 +1454,8 @@ async function loadPhases() {
 }
 
 const prName = (p) => `${p.host === 'github' ? '#' : '!'}${p.number}`
+// A tile chip shows one ✓: purple once merged, else green when approved; its title says which.
+const prMarks = (p) => [p.approved && ' · approved', p.merged && ' · merged'].filter(Boolean).join('')
 
 const firstSentence = (p) => p.split(/(?<=[.?!])\s|\n/)[0].slice(0, 90)
 
@@ -1592,7 +1604,7 @@ function tileHtml(s) {
       <div class="f-transient">
         <div class="f-left">${msgBadgeHtml(s)}${shellsHtml(s)}${schedHtml(s)}${cacheHtml(s)}</div>
         ${s.prs?.length ? `<span class="prs">${[...s.prs].reverse().map((p) => `
-          <span class="pr" data-href="${esc(p.url)}" title="${esc(p.repo)} ${prName(p)}">PR ${prName(p)}</span>`).join('')}</span>` : ''}
+          <span class="pr" data-href="${esc(p.url)}" title="${esc(p.repo)} ${prName(p)}${prMarks(p)}">PR ${prName(p)}${p.merged ? ' <span class="merged">✓</span>' : p.approved ? ' <span class="approved">✓</span>' : ''}</span>`).join('')}</span>` : ''}
       </div>
     </div>`)
   return parts.join('')
@@ -2037,7 +2049,7 @@ function drawerHtml(s) {
     ${s.context?.percent != null ? `<dt>context</dt><dd>${Math.round(s.context.percent)}% of ${Math.round(s.context.window / 1000)}k</dd>` : ''}
     ${s.costUsd != null ? `<dt>cost</dt><dd>$${s.costUsd.toFixed(2)}</dd>` : ''}
     ${s.cache ? `<dt>prompt cache</dt><dd>${cacheDrawerText(s)}</dd>` : ''}
-    <dt>session id</dt><dd>${esc(s.sessionId)}</dd>
+    <dt>session id</dt><dd>${esc(s.sessionId)}<button class="copy-icon" data-copy="${esc(s.sessionId)}" data-icon title="copy session id" aria-label="copy session id"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg></button></dd>
   </dl>
   ${s.sandboxed
     ? '<p class="note">Runs in a sandbox: resume it there, not on this PC.</p>'
@@ -2068,7 +2080,7 @@ function drawerHtml(s) {
 
   if (s.prs?.length) {
     out.push(`<h3>Pull requests</h3><dl class="kv pr-list">${[...s.prs].reverse().map((p) => `
-      <dt>${esc(prName(p))}</dt><dd><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)}</a> · ${clock(p.at)}</dd>`).join('')}</dl>`)
+      <dt>${esc(prName(p))}</dt><dd><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)}</a> · ${clock(p.at)}${p.approved ? ` · <span class="approved">✓ approved</span> ${clock(p.approved)}` : ''}${p.merged ? ` · <span class="merged">✓ merged</span> ${clock(p.merged)}` : ''}</dd>`).join('')}</dl>`)
   }
 
   const progress = progressText(s)
@@ -2142,7 +2154,16 @@ function closeDrawer() {
 document.addEventListener('click', async (e) => {
   const copy = e.target.closest('[data-copy]')
   if (copy) {
-    try { await navigator.clipboard.writeText(copy.dataset.copy); copy.textContent = 'copied' } catch { copy.textContent = copy.dataset.copy }
+    // An icon keeps its look: it turns green and says so in its title for a moment.
+    const icon = 'icon' in copy.dataset
+    try {
+      await navigator.clipboard.writeText(copy.dataset.copy)
+      if (!icon) copy.textContent = 'copied'
+      else { copy.classList.add('copied'); copy.title = 'copied'; setTimeout(() => { copy.classList.remove('copied'); copy.title = 'copy session id' }, 1500) }
+    } catch {
+      if (!icon) copy.textContent = copy.dataset.copy
+      else copy.title = 'copy failed: select the id instead'
+    }
     return
   }
   // A PR link on a tile: the tile is a button, so it can't hold a real <a>.
